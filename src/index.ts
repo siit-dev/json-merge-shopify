@@ -31,6 +31,7 @@ export {
   Logger,
   GitMergerOptions,
   GitMergerResult,
+  JsonValidationError,
   SeedResult,
   defaultGitMergerOptions,
   AncestorIdentifier,

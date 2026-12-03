@@ -374,6 +374,44 @@ describe('6. strict mode, corrupt baselines and the seed', () => {
     expect(index().paths[NEW]).toEqual({ source: live, state: 'accepted' });
   });
 
+  it('refuses to recreate a deleted path from an unverified deploy in strict mode', async () => {
+    deployedTheme({ [PAGE]: page({ a: 'A0' }) });
+    const baseline = repo.raw(BASELINE_INDEX, 'main');
+    const head = repo.commit('main', { [PAGE]: null }, 'Delete template');
+    const deploy = repo.commit(
+      'live-mirror',
+      { [PAGE]: page({ a: 'A1' }) },
+      'Sync from production: no provenance',
+    );
+
+    const result = await new GitMerger(
+      options({ requireBaseline: true, createNewFiles: true }),
+    ).run();
+    expect(result.hasErrors).toBe(true);
+    expect(String(result.error)).toContain(deploy);
+    expectNothingPublished(head);
+    expect(repo.raw(BASELINE_INDEX, 'main')).toBe(baseline);
+    expect(repo.git('status', '--porcelain')).toBe('');
+  });
+
+  it('can import a new merchant-created file in strict mode', async () => {
+    const NEW = 'templates/merchant.json';
+    deployedTheme({ [PAGE]: page({ a: 'A0' }) });
+    const live = repo.commit(
+      'live-mirror',
+      { [NEW]: page({ a: 'new' }) },
+      SHOPIFY,
+    );
+
+    const result = await new GitMerger(
+      options({ requireBaseline: true, createNewFiles: true }),
+    ).run();
+    expect(result.hasErrors).toBe(false);
+    expect(result.hasCommitted).toBe(true);
+    expect(repo.read(NEW, 'main')).toEqual(page({ a: 'new' }));
+    expect(index().paths[NEW]).toEqual({ source: live, state: 'accepted' });
+  });
+
   it('records a path created after the seed when both sides have the same content', async () => {
     const NEW = 'templates/new.json';
     deployedTheme({ [PAGE]: page({ a: 'A0' }) });
