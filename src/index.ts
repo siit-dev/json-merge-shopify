@@ -2,6 +2,7 @@ export {
   Merger,
   MergerConstructorOptions,
   ConflictNode,
+  MergeResolution,
   PreferredSide,
 } from './merger/Merger';
 
@@ -30,7 +31,33 @@ export {
   Logger,
   GitMergerOptions,
   GitMergerResult,
+  SeedResult,
   defaultGitMergerOptions,
   AncestorIdentifier,
   possibleConfigFiles,
 } from './git-integration/GitMerger';
+
+export {
+  BASELINE_DIR,
+  BASELINE_INDEX,
+  BASELINE_SEED_RECORD,
+  BaselineEntry,
+  BaselineError,
+  BaselineIndex,
+  DeployProvenance,
+  parseBaselineIndex,
+  parseDeployTrailers,
+} from './git-integration/baseline';
+
+export {
+  SeedChange,
+  SeedDecision,
+  SeedDecisionItem,
+  SeedDecisionsFile,
+  SeedDifference,
+  SeedFile,
+  SeedPlan,
+  formatSeedPlan,
+  seedDecisionsTemplate,
+  semanticDifferences,
+} from './git-integration/seed';

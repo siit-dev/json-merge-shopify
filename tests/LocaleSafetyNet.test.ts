@@ -1,5 +1,8 @@
 'use strict';
 
+// End-to-end runs in throwaway git repositories: slow on loaded CI runners.
+jest.setTimeout(60_000);
+
 import GitMerger from '../src/git-integration/GitMerger';
 import { localOptions, TestRepo } from './utils/test-repo';
 

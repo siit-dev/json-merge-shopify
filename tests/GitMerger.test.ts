@@ -723,7 +723,7 @@ it('uses the last automated commit time on the first attributed run', async () =
   expect(message).not.toContain('Alice');
 });
 
-it('keeps the original message when Shopify metadata is absent', async () => {
+it('keeps the original message, plus the source trailer, when Shopify metadata is absent', async () => {
   const sourceHead = await commitSourceEdit(
     'templates/page.json',
     'new',
@@ -740,7 +740,28 @@ it('keeps the original message when Shopify metadata is absent', async () => {
   await merger.commit();
 
   expect((await git.raw(['show', '-s', '--format=%B', 'HEAD'])).trim()).toBe(
-    '[AUTOMATED] custom',
+    `[AUTOMATED] custom\n\nShopify-Source-Commit: ${sourceHead}`,
+  );
+});
+
+it('reads the editor from the current "Changed by:" Shopify format', async () => {
+  const sourceHead = await commitSourceEdit(
+    'templates/page.json',
+    'new',
+    'Update from Shopify for theme shop/live-mirror by Ada\n\n' +
+      'Committed from shop: Dardart\nChanged by: Ada\n\n' +
+      'Files:\n- modified templates/page.json (Ada)',
+  );
+  await stageMainEdit();
+
+  const merger = new GitMerger({ gitRoot, commitMessage: '[AUTOMATED] sync' });
+  merger.lastMergedFiles = ['templates/page.json'];
+  (merger as any).lastSourceCommit = sourceHead;
+  await merger.commit();
+
+  expect((await git.raw(['show', '-s', '--format=%B', 'HEAD'])).trim()).toBe(
+    '[AUTOMATED] sync\n\nCommitted from shop: Dardart\nTheme edited by: Ada\n\n' +
+      `Shopify-Source-Commit: ${sourceHead}`,
   );
 });
 
@@ -788,7 +809,7 @@ it('omits attribution when the saved Shopify source commit is unreachable', asyn
   await merger.commit();
 
   expect((await git.raw(['show', '-s', '--format=%B', 'HEAD'])).trim()).toBe(
-    '[AUTOMATED] current',
+    `[AUTOMATED] current\n\nShopify-Source-Commit: ${sourceHead}`,
   );
   expect(warning).toHaveBeenCalledWith(
     'Shopify source commit is no longer reachable; omitting attribution.',

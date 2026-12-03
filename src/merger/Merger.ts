@@ -28,6 +28,22 @@ export interface ConflictNode {
   PATH: string;
 }
 
+/**
+ * A key both sides changed, settled without a conflict node:
+ * - `conflict`: both sides changed the value; `preferred` picked one;
+ * - `edit-delete`: one side deleted what the other edited.
+ * `ours` / `theirs` / `ancestor` are `undefined` where the key is missing.
+ * Conflicts inside arrays of objects (`ArrayMerger`) are not listed.
+ */
+export interface MergeResolution {
+  path: string[];
+  kind: 'conflict' | 'edit-delete';
+  resolution: 'ours' | 'theirs';
+  ours: any;
+  theirs: any;
+  ancestor: any;
+}
+
 export class Merger {
   ours: any;
   theirs: any;
@@ -38,6 +54,8 @@ export class Merger {
   _hasConflicts: boolean = false;
   /** Paths of the `order` / `block_order` lists merged by `mergeArray`. */
   private orderListPaths: Path[] = [];
+  /** Keys both sides changed, and which side the merge kept. */
+  resolutions: MergeResolution[] = [];
 
   constructor({
     ours,
@@ -64,6 +82,7 @@ export class Merger {
       Array.isArray(this.theirs) &&
       Array.isArray(this.ancestor);
     this.orderListPaths = [];
+    this.resolutions = [];
     const result = isArray
       ? this.mergeArray(this.ancestor, this.ours, this.theirs)
       : this.mergeObject(this.ancestor, this.ours, this.theirs);
@@ -119,8 +138,24 @@ export class Merger {
         } else {
           // The value was removed on one side but not the other
           // If it was removed on their side, take theirs. Otherwise, keep ours.
+          const remaining = theirValueExists ? theirValue : ourValue;
+          const editedAndDeleted =
+            JSON.stringify(remaining) !== JSON.stringify(ancestorValue);
           if (!theirValueExists && this.deletionsAllowed) {
             ourNode[key] = theirValue;
+          }
+          if (editedAndDeleted) {
+            // Theirs deleted what ours edited: the deletion wins when allowed.
+            // Ours deleted what theirs edited: it stays deleted.
+            const theirsWon = !theirValueExists && this.deletionsAllowed;
+            this.recordResolution(
+              'edit-delete',
+              subPath,
+              ancestorValue,
+              ourValue,
+              theirValue,
+              theirsWon ? 'theirs' : 'ours',
+            );
           }
         }
 
@@ -152,12 +187,28 @@ export class Merger {
             this.deletionsAllowed
           ) {
             ourNode[key] = theirValue;
+            this.recordResolution(
+              'conflict',
+              subPath,
+              ancestorValue,
+              ourValue,
+              theirValue,
+              'theirs',
+            );
             continue;
           }
 
           // If we removed the array and they didn't, we remove it too
           if (ancestorValueIsArray === theirValueIsArray) {
             ourNode[key] = ourValue;
+            this.recordResolution(
+              'conflict',
+              subPath,
+              ancestorValue,
+              ourValue,
+              theirValue,
+              'ours',
+            );
             continue;
           }
         } else {
@@ -192,10 +243,18 @@ export class Merger {
 
       // If we get here, we have a conflict at this key
       // In this case, we take the value from the preferred branch.
-      if (this.preferred === 'ours') {
-        continue;
-      } else if (this.preferred === 'theirs') {
-        ourNode[key] = theirValue;
+      if (this.preferred === 'ours' || this.preferred === 'theirs') {
+        this.recordResolution(
+          'conflict',
+          subPath,
+          ancestorValue,
+          ourValue,
+          theirValue,
+          this.preferred,
+        );
+        if (this.preferred === 'theirs') {
+          ourNode[key] = theirValue;
+        }
         continue;
       }
 
@@ -353,6 +412,17 @@ export class Merger {
       current = current[key];
     }
     return current;
+  }
+
+  private recordResolution(
+    kind: MergeResolution['kind'],
+    path: Path,
+    ancestor: any,
+    ours: any,
+    theirs: any,
+    resolution: MergeResolution['resolution'],
+  ): void {
+    this.resolutions.push({ path, kind, resolution, ours, theirs, ancestor });
   }
 
   /**
