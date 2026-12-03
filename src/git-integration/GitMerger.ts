@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import path from 'path';
 import * as glob from 'glob';
 import { Merger } from '../merger/Merger';
+import { isLocaleFile, restoreDroppedKeys } from '../merger/restoreDroppedKeys';
 // @ts-ignore
 import prettier from 'prettier';
 import appRoot from 'app-root-path';
@@ -62,6 +63,11 @@ export interface GitMergerOptions {
   failIfThemeCheckMissing?: boolean;
   commitMessage?: string;
   createNewFiles?: boolean;
+  /**
+   * Let the live-mirror branch delete translation keys from `locales/*.json`.
+   * Off by default: every key `main` has that the merge dropped is put back.
+   */
+  allowLocaleDeletionsFromLive?: boolean;
   ancestorIdentifier?: AncestorIdentifier | null;
   formatter?: ((json: string, path: string) => Promise<string>) | null;
   logger?: Logger | null;
@@ -73,6 +79,8 @@ export interface GitMergerResult {
   hasConflict?: boolean;
   hasErrors?: boolean;
   hasCommitted?: boolean;
+  /** Translation keys kept on `main` that live-mirror no longer has, by file. */
+  restoredLocaleKeys?: Record<string, string[]>;
   error?: any;
 }
 
@@ -98,6 +106,7 @@ export const defaultGitMergerOptions: Required<GitMergerOptions> = {
   runLocallyOnly: false,
   ancestorIdentifier: null,
   createNewFiles: false,
+  allowLocaleDeletionsFromLive: false,
   logger: null,
   verbose: false,
 };
@@ -127,7 +136,10 @@ export class GitMerger {
   logger: Logger | null;
   verbose: boolean;
   createNewFiles: boolean;
+  allowLocaleDeletionsFromLive: boolean;
   lastMergedFiles: string[] | null = null;
+  /** Translation keys the locale safety net kept in the last run, by file. */
+  restoredLocaleKeys: Map<string, string[]> = new Map();
   private lastSourceCommit: string | null = null;
 
   /**
@@ -173,6 +185,7 @@ export class GitMerger {
       runLocallyOnly,
       ancestorIdentifier,
       createNewFiles,
+      allowLocaleDeletionsFromLive,
       logger,
       verbose,
     } = mergedOptions;
@@ -194,6 +207,7 @@ export class GitMerger {
     this.logger = logger;
     this.verbose = verbose;
     this.createNewFiles = createNewFiles;
+    this.allowLocaleDeletionsFromLive = !!allowLocaleDeletionsFromLive;
 
     if (formatter) {
       this.formatter = formatter;
@@ -267,6 +281,7 @@ export class GitMerger {
 
   async run(): Promise<GitMergerResult> {
     this.lastSourceCommit = null;
+    this.restoredLocaleKeys = new Map();
     // 0. Do we have uncommitted changes?
     let status = await this.git.status();
     if (status.files.length > 0) {
@@ -314,6 +329,7 @@ export class GitMerger {
           hasErrors: false,
           mergedFiles,
           hasConflict,
+          restoredLocaleKeys: Object.fromEntries(this.restoredLocaleKeys),
         };
       }
 
@@ -339,6 +355,7 @@ export class GitMerger {
         hasErrors: false,
         mergedFiles,
         hasConflict,
+        restoredLocaleKeys: Object.fromEntries(this.restoredLocaleKeys),
       };
     } catch (error) {
       throw error;
@@ -716,9 +733,11 @@ export class GitMerger {
       };
     }
 
-    // Merge the files
+    // Merge the files. `Merger` changes `ours` in place, so keep a copy of
+    // main's version for the locale safety net.
     await this.logInfo(`Merging ${file}...`);
     const emptyValue = isArray ? [] : {};
+    const oursBeforeMerge = JSON.parse(JSON.stringify(ours || emptyValue));
     const merger = new Merger({
       ancestor: base,
       ours: ours || emptyValue,
@@ -727,12 +746,50 @@ export class GitMerger {
       filename: file,
     });
     const merged = merger.merge();
+    await this.keepLocaleKeysDroppedByLive(file, merged, oursBeforeMerge);
     await this.saveAndCommitJsonFile(file, merged);
 
     return {
       hasConflict: merger.hasConflicts(),
       isMerged: true,
     };
+  }
+
+  /**
+   * Locale safety net: live-mirror never deletes a translation key. For
+   * `locales/*.json`, put back every key `main` had that the merge result
+   * dropped, recursively. Live may still add keys and change values, and
+   * `main` may still delete keys.
+   *
+   * This runs after the merge on purpose: `Merger`'s `deletionsAllowed` flag
+   * is not enough, because when a whole subtree on `main` equals the base the
+   * merger copies live's subtree in one step without visiting its keys.
+   *
+   * @returns the dotted paths of the keys put back
+   */
+  async keepLocaleKeysDroppedByLive(
+    file: string,
+    merged: any,
+    oursBeforeMerge: any,
+  ): Promise<string[]> {
+    if (this.allowLocaleDeletionsFromLive || !isLocaleFile(file)) {
+      return [];
+    }
+
+    const restored = restoreDroppedKeys(merged, oursBeforeMerge);
+    if (restored.length === 0) {
+      return [];
+    }
+
+    this.restoredLocaleKeys.set(file, restored);
+    await this.logWarning(
+      `Kept ${restored.length} translation key(s) in ${file} that "${
+        this.liveMirrorBranch
+      }" no longer has (allowLocaleDeletionsFromLive is off):\n${restored
+        .map((key) => `  - ${key}`)
+        .join('\n')}`,
+    );
+    return restored;
   }
 
   /**
@@ -1167,10 +1224,37 @@ export class GitMerger {
     }
   }
 
+  /**
+   * Describe the translation keys the locale safety net kept, for the files
+   * in the commit.
+   */
+  private describeRestoredLocaleKeys(files: string[]): string {
+    const lines: string[] = [];
+    for (const [file, keys] of this.restoredLocaleKeys) {
+      if (!files.includes(file)) continue;
+      for (const key of keys) lines.push(`- ${file}: ${key}`);
+    }
+    if (lines.length === 0) return '';
+
+    const limit = 200;
+    const shown = lines.slice(0, limit);
+    if (lines.length > limit) {
+      shown.push(`- and ${lines.length - limit} more (see the run log)`);
+    }
+    return `Kept translation keys that ${
+      this.liveMirrorBranch
+    } no longer has (allowLocaleDeletionsFromLive is off):\n${shown.join(
+      '\n',
+    )}`;
+  }
+
   private async buildCommitMessage(mergedFiles: string[]): Promise<string> {
-    const message = this.commitMessage
+    let message = this.commitMessage
       .replace('#liveMirror#', this.liveMirrorBranch)
       .replace('#files#', mergedFiles.join(', '));
+
+    const keptKeys = this.describeRestoredLocaleKeys(mergedFiles);
+    if (keptKeys) message = `${message.trimEnd()}\n\n${keptKeys}`;
 
     if (!this.lastSourceCommit || mergedFiles.length === 0) return message;
 

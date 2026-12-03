@@ -14,6 +14,12 @@ export type Path = string[];
 
 const ConflictSeparator = '<<<<<<<<>>>>>>>>' as const;
 
+/** Shopify ID lists and the object holding the IDs they reference. */
+const orderedCollections = {
+  order: 'sections',
+  block_order: 'blocks',
+} as const;
+
 export interface ConflictNode {
   CONFLICT: typeof ConflictSeparator;
   OURS: any;
@@ -30,6 +36,8 @@ export class Merger {
   preferred?: PreferredSide;
   deletionsAllowed: boolean = true;
   _hasConflicts: boolean = false;
+  /** Paths of the `order` / `block_order` lists merged by `mergeArray`. */
+  private orderListPaths: Path[] = [];
 
   constructor({
     ours,
@@ -55,9 +63,12 @@ export class Merger {
       Array.isArray(this.ours) &&
       Array.isArray(this.theirs) &&
       Array.isArray(this.ancestor);
-    return isArray
+    this.orderListPaths = [];
+    const result = isArray
       ? this.mergeArray(this.ancestor, this.ours, this.theirs)
       : this.mergeObject(this.ancestor, this.ours, this.theirs);
+    this.removeMissingOrderIds(result);
+    return result;
   }
 
   /**
@@ -276,50 +287,72 @@ export class Merger {
       resultArray.push(value);
     }
 
-    // Shopify checks.
+    // Shopify checks: an `order` / `block_order` list must only reference
+    // sections / blocks that exist. The sibling `sections` / `blocks` object
+    // may be merged after this list (object key order), so the check runs on
+    // the final result, in `removeMissingOrderIds()`.
     const currentKey = path[path.length - 1];
-
-    // Make sure we don't keep missing sections.
-    if (currentKey === 'order') {
-      const parent = this.getParentElementForPath(this.ours, path);
-      if (
-        parent &&
-        typeof parent === 'object' &&
-        parent.hasOwnProperty('sections')
-      ) {
-        const sections = parent.sections;
-        for (let i = 0; i < resultArray.length; i++) {
-          const sectionId = resultArray[i];
-
-          // If the block doesn't exist, remove it from the array.
-          if (!sections.hasOwnProperty(sectionId)) {
-            resultArray.splice(i, 1);
-          }
-        }
-      }
-    }
-
-    // Make sure we don't keep missing blocks.
-    if (currentKey === 'block_order') {
-      const parent = this.getParentElementForPath(this.ours, path);
-      if (
-        parent &&
-        typeof parent === 'object' &&
-        parent.hasOwnProperty('blocks')
-      ) {
-        const blocks = parent.blocks;
-        for (let i = 0; i < resultArray.length; i++) {
-          const blockId = resultArray[i];
-
-          // If the block doesn't exist, remove it from the array.
-          if (!blocks.hasOwnProperty(blockId)) {
-            resultArray.splice(i, 1);
-          }
-        }
-      }
+    if (
+      currentKey !== undefined &&
+      Object.prototype.hasOwnProperty.call(orderedCollections, currentKey)
+    ) {
+      this.orderListPaths.push(path);
     }
 
     return resultArray;
+  }
+
+  /**
+   * Remove IDs that no longer exist from the merged `order` / `block_order`
+   * lists. Runs once the whole merge is done, so it sees the final
+   * `sections` / `blocks` objects, including entries the merge set to
+   * `undefined` (those are dropped when the result is serialized).
+   */
+  private removeMissingOrderIds(root: any): void {
+    for (const path of this.orderListPaths) {
+      const key = path[path.length - 1] as keyof typeof orderedCollections;
+      const parent = this.findElementForPath(root, path.slice(0, -1));
+      if (
+        !parent ||
+        typeof parent !== 'object' ||
+        Array.isArray(parent) ||
+        !Object.prototype.hasOwnProperty.call(parent, orderedCollections[key])
+      ) {
+        continue;
+      }
+
+      const ids = parent[key];
+      const collection = parent[orderedCollections[key]];
+      if (
+        !Array.isArray(ids) ||
+        !collection ||
+        typeof collection !== 'object'
+      ) {
+        continue;
+      }
+
+      // Filter rather than splice: splicing in a forward loop skips the ID
+      // that follows each removed one.
+      parent[key] = ids.filter(
+        (id) =>
+          Object.prototype.hasOwnProperty.call(collection, id) &&
+          collection[id] !== undefined,
+      );
+    }
+  }
+
+  /**
+   * Get the element at a path, or undefined when the path does not exist.
+   */
+  private findElementForPath(obj: any, path: Path): any {
+    let current: any = obj;
+    for (const key of path) {
+      if (current == null || typeof current !== 'object') {
+        return undefined;
+      }
+      current = current[key];
+    }
+    return current;
   }
 
   /**

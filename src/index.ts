@@ -7,6 +7,8 @@ export {
 
 export { formatJson, FormatterOptions } from './formatter/formatJson';
 
+export { restoreDroppedKeys, isLocaleFile } from './merger/restoreDroppedKeys';
+
 export {
   Comparer,
   ComparisonResult,
