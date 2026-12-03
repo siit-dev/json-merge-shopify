@@ -72,9 +72,18 @@ of theme deploys (Shopify ignores `.github/`).
 **Base selection**, per path (logged for every path, and returned as `baseSources`):
 
 1. the `ancestorIdentifier` hook, when set;
-2. a **verified deploy** on `live-mirror` that is newer, by ancestry, than the path's baseline entry;
-3. the baseline entry: its content, or an empty file when the entry is `absent`;
-4. no entry: the newest verified deploy; failing that, strict mode stops, and otherwise the 1.0.x base is used.
+2. the newest **deploy** on `live-mirror` that changed the path after the baseline entry's source (by ancestry, not
+   date), when it is **verified**;
+3. the accepted content the baseline holds;
+4. no accepted version (no entry, or `absent`): the newest verified deploy that wrote the path.
+
+When none applies, or when the newest deploy after the accepted version **cannot be verified** (no trailers, a file
+transformed at deploy time, a path not listed), the base is unknown: strict mode stops, and otherwise the 1.0.x base
+is used for that path, with a warning. A deploy is a commit whose message matches `liveDeployCommitPattern`, so a
+repository whose deploys do not yet write the trailers below falls back to the 1.0.x base after each deploy (or stops,
+in strict mode) instead of silently using a stale baseline. Deploys that do not go through `live-mirror` commits (for
+example `shopify theme push` from CI) look like merchant edits and cannot be detected: do not seed such a repository
+until its deploys write provenance.
 
 A deploy commit is verified for a path when its message matches `liveDeployCommitPattern`, and its last paragraph
 holds both trailers below, and the commit named by `Main-Source-Commit` is an ancestor of `main` whose blob for the
@@ -91,9 +100,9 @@ Deployed-Paths: sections/
 `Deployed-Paths` may repeat; values are separated by commas or spaces, may continue on lines starting with a space,
 and an entry ending in `/` covers a folder.
 
-**Acceptance.** A run updates the entry of a path when live changed since its base (or the path had no entry), even if
-`main`'s file does not change: the run then makes a baseline-only commit. Paths without a live change keep their
-entry and source. An identical rerun writes nothing. The baseline is written and staged together with the merged
+**Acceptance.** A run updates the entry of a path whenever live's content differs from the stored one (deploys
+included), or the path had no accepted version, even if `main`'s file does not change: the run then makes a
+baseline-only commit. Paths without a live change keep their entry and source. An identical rerun writes nothing. The baseline is written and staged together with the merged
 JSON, and only when the whole merge succeeded: a conflict or a baseline problem publishes neither. A file on `live`
 that exists but does not parse stops the run instead of counting as absent.
 
@@ -119,8 +128,10 @@ npx json-merge-shopify seed --interactive                # decide in the termina
 ```
 
 Common flags: `--config <file>`, `--git-root <dir>`, `--main-branch <name>`, `--live-mirror-branch <name>`,
-`--json-paths <glob,glob>`, `--local` (use the local `live-mirror` branch), `--no-commit` (stage only). Every
-difference needs a decision, and a decision written against other values (live or `main` moved) is refused.
+`--json-paths <glob,glob>`, `--local` (use the local `live-mirror` branch), `--no-commit` (stage only); they win over a
+config file. Every difference needs a decision. A decision written against other values (live or `main` moved) is
+refused, and so are decisions that would leave an `order` / `block_order` ID without its section or block. The seed
+needs a clean work tree: keep the decisions file outside the repository, or commit it first.
 
 ### Commit message
 

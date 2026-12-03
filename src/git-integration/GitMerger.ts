@@ -31,6 +31,7 @@ import {
   SeedDifference,
   SeedPlan,
   applyTakeDecisions,
+  findMissingOrderIds,
   preview,
   resolveSeedDecisions,
   semanticDifferences,
@@ -157,8 +158,12 @@ interface ResolvedBase {
 
 interface DeployCandidate {
   hash: string;
-  mainSource: string;
+  /** `Main-Source-Commit:`; null when the trailer is missing. */
+  mainSource: string | null;
+  /** `Deployed-Paths:` entries. */
   paths: string[];
+  /** Files the commit changed. */
+  files: string[];
 }
 
 export const defaultGitMergerOptions: Required<GitMergerOptions> = {
@@ -942,10 +947,13 @@ export class GitMerger {
     const emptyValue = isArray ? [] : {};
     const oursBeforeMerge = JSON.parse(JSON.stringify(ours || emptyValue));
     const snapshot = JSON.stringify(oursBeforeMerge);
+    // `Merger` puts live's sub-objects into the result by reference, and the
+    // locale safety net then changes the result: merge copies, so the
+    // caller's base and live content (stored in the baseline) stay intact.
     const merger = new Merger({
-      ancestor: base,
+      ancestor: JSON.parse(JSON.stringify(base ?? emptyValue)),
       ours: ours || emptyValue,
-      theirs: theirs || emptyValue,
+      theirs: JSON.parse(JSON.stringify(theirs || emptyValue)),
       preferred: this.preferred,
       filename: file,
     });
@@ -1066,28 +1074,35 @@ export class GitMerger {
 
     // The file exists on live only.
     if (!ours.exists && theirs.exists) {
-      if (entry?.state === 'accepted') {
-        try {
-          const accepted = await this.readBaselineContent(file);
-          if (sameJson(accepted, theirs.content)) {
-            await this.logInfo(
-              `${file} was accepted earlier and then deleted on "${this.mainBranch}"; not recreating it.`,
-            );
-            return noChange;
-          }
-        } catch (error) {
-          this.baselineProblems.push((error as Error).message);
-          return noChange;
-        }
-        await this.logWarning(
-          `${file}: deleted on "${this.mainBranch}" after it was accepted, then edited on "${this.liveMirrorBranch}".`,
-        );
-      }
       if (!this.createNewFiles) {
         await this.logWarning(
           `The file ${file} exists in the "${this.liveMirrorBranch}" branch but not in the "${this.mainBranch}" branch. Skipping because "createNewFiles" flag is false.`,
         );
         return noChange;
+      }
+      // Main deleted a version it had accepted or deployed: keep it deleted.
+      const knownVersions: any[] = [];
+      try {
+        if (entry?.state === 'accepted') {
+          knownVersions.push(await this.readBaselineContent(file));
+        }
+        const deploy = await this.findDeployBase(file, entry?.source ?? null);
+        if (deploy?.verified) knownVersions.push(deploy.content);
+      } catch (error) {
+        if (!(error instanceof BaselineError)) throw error;
+        this.baselineProblems.push(error.message);
+        return noChange;
+      }
+      if (knownVersions.some((known) => sameJson(known, theirs.content))) {
+        await this.logInfo(
+          `${file} was accepted or deployed, then deleted on "${this.mainBranch}"; not recreating it.`,
+        );
+        return noChange;
+      }
+      if (knownVersions.length > 0) {
+        await this.logWarning(
+          `${file}: deleted on "${this.mainBranch}" after it was accepted or deployed, then edited on "${this.liveMirrorBranch}".`,
+        );
       }
       await this.logWarning(
         `The file ${file} exists in the "${this.liveMirrorBranch}" branch but not in the "${this.mainBranch}" branch. Saving it in the "${this.mainBranch}" branch, because "createNewFiles" flag is true.`,
@@ -1101,10 +1116,10 @@ export class GitMerger {
       return noChange;
     }
 
-    // Both sides have the same content and no entry yet (a path created
-    // after the seed, then deployed): main has it, so it accepted it.
+    // Both sides have the same content and no accepted version yet (a path
+    // created after the seed, then deployed): main has it, so it accepted it.
     if (
-      !entry &&
+      entry?.state !== 'accepted' &&
       !this.ancestorIdentifier &&
       sameJson(ours.content, theirs.content)
     ) {
@@ -1113,10 +1128,15 @@ export class GitMerger {
       return noChange;
     }
 
-    // Both sides have the file: find the merge base.
+    // Both sides have the file: find the merge base, and the version the
+    // baseline holds (what acceptance compares live with).
     let base: ResolvedBase | null;
+    let stored: any = undefined;
     try {
       base = await this.resolveBase(file, entry, isArray);
+      if (entry?.state === 'accepted') {
+        stored = await this.readBaselineContent(file);
+      }
     } catch (error) {
       if (error instanceof BaselineError) {
         this.baselineProblems.push(error.message);
@@ -1136,8 +1156,10 @@ export class GitMerger {
     this.baseSources.set(file, base.description);
     await this.logInfo(`Base for ${file}: ${base.description}`);
 
-    // Acceptance: record live's version when it changed since the base.
-    const liveChanged = !entry || !sameJson(theirs.content, base.content);
+    // Acceptance (rule 2): record live's version whenever it differs from
+    // the stored one, deploys included, so the baseline stands on its own.
+    const liveChanged =
+      entry?.state !== 'accepted' || !sameJson(theirs.content, stored);
 
     let result = noChange;
     if (!sameJson(ours.content, theirs.content)) {
@@ -1158,12 +1180,14 @@ export class GitMerger {
   /**
    * The merge base for a path both sides have, in order of priority:
    * 1. the `ancestorIdentifier` hook;
-   * 2. a verified deploy that is newer than the baseline entry;
-   * 3. the baseline entry: live's accepted content, or empty when the
-   *    baseline records the path as absent on live;
-   * 4. without an entry (a path no sync has processed since the seed): the
-   *    newest verified deploy; failing that, stop in strict mode, otherwise
-   *    the legacy base.
+   * 2. the newest deploy that changed the path after the accepted version,
+   *    when its provenance is verified;
+   * 3. the accepted live content the baseline holds;
+   * 4. without an accepted version (no entry, or `absent`): the newest
+   *    verified deploy that wrote the path.
+   * When none applies, or the newest deploy after the accepted version
+   * cannot be verified, the base is unknown: strict mode stops, and
+   * otherwise the legacy base is used for that path.
    */
   private async resolveBase(
     file: string,
@@ -1188,49 +1212,51 @@ export class GitMerger {
       };
     }
 
-    if (!entry) {
-      // No sync accepted any live version of this path yet, so main's own
-      // deployed version is the last one it accepted.
-      const deploy = await this.findVerifiedDeploy(file, null);
-      if (deploy) {
+    if (!entry || entry.state === 'absent') {
+      // No sync accepted a live version of this path that still exists, so
+      // main's own deployed version is the last one it accepted. Without a
+      // verified deploy the base is unknown: an empty base would turn main's
+      // later edits into conflicts that `preferred: theirs` reverts.
+      const what = entry
+        ? `the baseline records ${file} as absent on live at ${entry.source}`
+        : `${file} has no baseline entry`;
+      const deploy = await this.findDeployBase(file, entry?.source ?? null);
+      if (deploy?.verified) {
         return {
           content: deploy.content,
-          description: `verified deploy ${deploy.hash} (Main-Source-Commit ${deploy.mainSource}); no baseline entry yet`,
+          description: `verified deploy ${deploy.hash} (Main-Source-Commit ${deploy.mainSource}); ${what}`,
         };
       }
       if (this.requireBaseline) {
         throw new BaselineError(
-          `${file} has no baseline entry and no verified deploy, and requireBaseline is on.`,
+          deploy
+            ? `${what}, and deploy ${deploy.hash}, the last one that changed it, has no verifiable provenance (requireBaseline is on).`
+            : `${what}, and no verified deploy wrote it (requireBaseline is on).`,
         );
       }
-      const commit = await this.getAncestorCommit(file, {
-        existsInMain: true,
-        existsInLiveMirror: true,
-      });
-      if (!commit) return null;
-      const { exists, content } = await this.getFileContentFromCommit(
-        file,
-        commit,
-      );
-      return {
-        content: exists ? content : empty,
-        description: `commit ${commit} (legacy: no baseline entry)`,
-      };
+      return this.legacyBase(file, empty, what);
     }
 
-    const deploy = await this.findVerifiedDeploy(file, entry.source);
-    if (deploy) {
+    const deploy = await this.findDeployBase(file, entry.source);
+    if (deploy?.verified) {
       return {
         content: deploy.content,
         description: `verified deploy ${deploy.hash} (Main-Source-Commit ${deploy.mainSource}), newer than the baseline (${entry.state} at ${entry.source})`,
       };
     }
-
-    if (entry.state === 'absent') {
-      return {
-        content: empty,
-        description: `empty: the baseline records ${file} as absent on live at ${entry.source}`,
-      };
+    if (deploy) {
+      // A deploy wrote the path after the accepted version, but nothing proves
+      // what it wrote: the baseline is stale and the right base is unknown.
+      const reason = `deploy ${deploy.hash} changed ${file} after the baseline (${entry.source}) without verifiable provenance (Main-Source-Commit and Deployed-Paths trailers, content identical to that main commit)`;
+      if (this.requireBaseline) {
+        throw new BaselineError(`${reason}; the merge base is unknown.`);
+      }
+      await this.logWarning(`${reason}; using the legacy merge base for it.`);
+      return this.legacyBase(
+        file,
+        empty,
+        `unverified deploy ${deploy.hash} after the baseline`,
+      );
     }
 
     return {
@@ -1239,29 +1265,60 @@ export class GitMerger {
     };
   }
 
+  /** The 1.0.x merge base for a path, used only outside strict mode. */
+  private async legacyBase(
+    file: string,
+    empty: any,
+    why: string,
+  ): Promise<ResolvedBase | null> {
+    const commit = await this.getAncestorCommit(file, {
+      existsInMain: true,
+      existsInLiveMirror: true,
+    });
+    if (!commit) return null;
+    const { exists, content } = await this.getFileContentFromCommit(
+      file,
+      commit,
+    );
+    return {
+      content: exists ? content : empty,
+      description: `commit ${commit} (legacy: ${why})`,
+    };
+  }
+
   /**
-   * The newest deploy on live-mirror that is a descendant of the baseline
-   * entry's source (any, when `source` is null) and has verified provenance
-   * for the path:
+   * The newest deploy on live-mirror that changed the path after the
+   * baseline entry's source (at any time, when `source` is null), and whether
+   * its provenance is verified for the path:
    * - its message matches `liveDeployCommitPattern`;
    * - its `Main-Source-Commit:` trailer names an ancestor of `main`;
    * - its `Deployed-Paths:` trailer covers the path;
    * - its blob for the path equals that main commit's blob, which rules out
    *   deploy-time transformations.
-   * Candidates are ordered by live-mirror ancestry, not by date.
+   * Candidates are ordered by live-mirror ancestry, not by date. An older
+   * verified deploy is never used past a newer one that cannot be verified.
    */
-  private async findVerifiedDeploy(
+  private async findDeployBase(
     file: string,
     source: string | null,
-  ): Promise<(DeployCandidate & { content: any }) | null> {
-    const candidates = (await this.getDeployCandidates()).filter((c) =>
-      deployCovers(c.paths, file),
+  ): Promise<
+    | { verified: true; hash: string; mainSource: string; content: any }
+    | { verified: false; hash: string }
+    | null
+  > {
+    const touching = (await this.getDeployCandidates()).filter((c) =>
+      c.files.includes(file),
     );
-    if (candidates.length === 0) return null;
+    if (touching.length === 0) return null;
 
-    const sourceKnown = source === null || (await this.commitExists(source));
-    for (const candidate of candidates) {
-      if (source !== null && sourceKnown) {
+    if (source !== null && !(await this.commitExists(source))) {
+      throw new BaselineError(
+        `${file}: the baseline source ${source} is not in the repository, so it cannot be ordered against deploy ${touching[0].hash}, which changed this path. Reseed the baseline.`,
+      );
+    }
+
+    for (const candidate of touching) {
+      if (source !== null) {
         if (
           candidate.hash === source ||
           (await this.isAncestor(candidate.hash, source))
@@ -1275,17 +1332,15 @@ export class GitMerger {
       }
 
       if (!(await this.isVerifiedDeploy(candidate, file))) {
-        continue;
+        return { verified: false, hash: candidate.hash };
       }
-
-      if (!sourceKnown) {
-        throw new BaselineError(
-          `${file}: the baseline source ${source} is not in the repository, so it cannot be ordered against the verified deploy ${candidate.hash}. Reseed the baseline.`,
-        );
-      }
-
       const raw = await this.git.show([`${candidate.hash}:${file}`]);
-      return { ...candidate, content: JSON5.parse(raw) };
+      return {
+        verified: true,
+        hash: candidate.hash,
+        mainSource: candidate.mainSource!,
+        content: JSON5.parse(raw),
+      };
     }
     return null;
   }
@@ -1294,6 +1349,12 @@ export class GitMerger {
     candidate: DeployCandidate,
     file: string,
   ): Promise<boolean> {
+    if (!candidate.mainSource || !deployCovers(candidate.paths, file)) {
+      await this.logInfo(
+        `Deploy ${candidate.hash} is not verified for ${file}: it lacks a Main-Source-Commit trailer, or its Deployed-Paths trailers do not list the path.`,
+      );
+      return false;
+    }
     if (!(await this.isAncestor(candidate.mainSource, this.mainHead!))) {
       if (this.verbose) {
         await this.logInfo(
@@ -1313,7 +1374,12 @@ export class GitMerger {
     return true;
   }
 
-  /** Deploy commits on live-mirror with provenance trailers, newest first. */
+  /**
+   * Deploy commits on live-mirror, newest first (topological order), with
+   * the files each one changed. A deploy is a commit whose message matches
+   * `liveDeployCommitPattern`, with or without provenance trailers; with no
+   * pattern, any commit carrying a `Main-Source-Commit:` trailer.
+   */
   private async getDeployCandidates(): Promise<DeployCandidate[]> {
     if (this.deployCandidates) return this.deployCandidates;
 
@@ -1323,28 +1389,31 @@ export class GitMerger {
     const history = await this.git.raw([
       'log',
       '--topo-order',
-      '--format=%H%x00%B%x00%x00',
-      '--fixed-strings',
-      '--regexp-ignore-case',
-      '--grep=Main-Source-Commit:',
+      '--full-history',
+      '--no-renames',
+      '--format=%x01%H%x00%B%x00',
+      '--name-only',
       liveRef,
     ]);
 
     const candidates: DeployCandidate[] = [];
-    for (const record of history.split('\0\0')) {
-      const separator = record.indexOf('\0');
-      if (separator < 0) continue;
-      const hash = record.slice(0, separator).trim();
-      const body = record.slice(separator + 1);
-      if (
-        this.liveDeployCommitPattern &&
-        !this.liveDeployCommitPattern.test(body)
-      ) {
-        continue;
-      }
+    for (const record of history.split('\x01')) {
+      const [hash, body, names] = record.split('\0');
+      if (!hash || body === undefined) continue;
       const { mainSource, paths } = parseDeployTrailers(body);
-      if (!mainSource || paths.length === 0) continue;
-      candidates.push({ hash, mainSource, paths });
+      const isDeploy = this.liveDeployCommitPattern
+        ? this.liveDeployCommitPattern.test(body)
+        : mainSource !== null;
+      if (!isDeploy) continue;
+      candidates.push({
+        hash: hash.trim(),
+        mainSource,
+        paths,
+        files: (names || '')
+          .split('\n')
+          .map((name) => name.trim())
+          .filter(Boolean),
+      });
     }
 
     this.deployCandidates = candidates;
@@ -1520,6 +1589,14 @@ export class GitMerger {
       files.push({ file, onMain: main.exists, onLive: live.exists });
       differences.push(...semanticDifferences(file, main, live));
     }
+    if (files.length === 0) {
+      // Never record an empty baseline: it would make every path "new".
+      throw new Error(
+        `No theme JSON files match jsonPaths (${this.jsonPaths.join(
+          ', ',
+        )}) on "${this.mainBranch}" or live; nothing to seed.`,
+      );
+    }
     return { mainHead, liveHead, files, differences };
   }
 
@@ -1550,8 +1627,10 @@ export class GitMerger {
       (decisions.get(d.fingerprint) === 'take' ? taken : kept).push(d);
     }
 
-    // 1. Main's theme files, with the "take" decisions applied.
-    const index: BaselineIndex = emptyIndex();
+    // 1. Main's theme files, with the "take" decisions applied. Everything
+    // is computed and checked before anything is written.
+    const files = [];
+    const inconsistencies: string[] = [];
     for (const { file, onMain, onLive } of plan.files) {
       const main = onMain
         ? (await this.readJsonStrict(file, plan.mainHead)).content
@@ -1560,8 +1639,34 @@ export class GitMerger {
         ? (await this.readJsonStrict(file, plan.liveHead)).content
         : undefined;
       const takenHere = taken.filter((d) => d.file === file);
+      const content =
+        takenHere.length > 0 ? applyTakeDecisions(main, live, takenHere) : main;
       if (takenHere.length > 0) {
-        const content = applyTakeDecisions(main, live, takenHere);
+        inconsistencies.push(
+          ...findMissingOrderIds(content).map((issue) => `${file}: ${issue}`),
+        );
+      }
+      files.push({ file, onMain, onLive, main, live, content, takenHere });
+    }
+    if (inconsistencies.length > 0) {
+      throw new Error(
+        `The seed decisions would leave IDs in order / block_order without their section or block; decide them together:\n- ${inconsistencies.join(
+          '\n- ',
+        )}`,
+      );
+    }
+
+    const index: BaselineIndex = emptyIndex();
+    for (const {
+      file,
+      onMain,
+      onLive,
+      main,
+      live,
+      content,
+      takenHere,
+    } of files) {
+      if (takenHere.length > 0) {
         if (content === undefined) {
           await this.git.raw(['rm', '-q', '--', file]);
         } else if (!sameJson(content, main) || !onMain) {
@@ -2335,10 +2440,10 @@ export class GitMerger {
       .replace('#files#', filesLabel);
 
     const sections = [
-      this.describeRestoredLocaleKeys(themeFiles),
+      this.describeRestoredLocaleKeys(livePaths),
       this.describeResolvedConflicts(livePaths),
       baselinePaths.length > 0 && this.lastSourceCommit
-        ? `Baseline: "${this.mainBranch}" accepted live ${
+        ? `Baseline: updated to live ${
             this.lastSourceCommit
           } for ${baselinePaths.join(', ')}.`
         : '',

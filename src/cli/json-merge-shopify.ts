@@ -91,9 +91,20 @@ function createMerger(flags: CliArguments['flags']): GitMerger {
   const merger = flags.config
     ? new GitMerger(String(flags.config), overrides)
     : new GitMerger(null, overrides);
-  // A config file takes precedence over constructor overrides; flags given
-  // on the command line win over both.
-  if (flags['no-commit']) merger.createCommit = false;
+
+  // A config file takes precedence over constructor overrides, so apply the
+  // command line again: flags win over the config file.
+  if (flags['git-root'] && path.resolve(merger.gitRoot) !== gitRoot) {
+    throw new Error(
+      `--git-root ${gitRoot} conflicts with gitRoot ${merger.gitRoot} in the config file.`,
+    );
+  }
+  merger.createCommit = !flags['no-commit'];
+  if (flags.verbose) merger.verbose = true;
+  if (overrides.mainBranch) merger.mainBranch = overrides.mainBranch;
+  if (overrides.liveMirrorBranch)
+    merger.liveMirrorBranch = overrides.liveMirrorBranch;
+  if (overrides.jsonPaths) merger.jsonPaths = overrides.jsonPaths;
   if (flags.local) merger.runLocallyOnly = true;
   return merger;
 }

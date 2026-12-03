@@ -293,6 +293,41 @@ export function applyTakeDecisions(
   return content;
 }
 
+/**
+ * IDs listed in an `order` / `block_order` array whose section / block is
+ * missing from the sibling `sections` / `blocks` object, anywhere in the
+ * content. Seed decisions are made key by key, so they can separate the two.
+ */
+export function findMissingOrderIds(content: any): string[] {
+  const issues: string[] = [];
+  const lists = { order: 'sections', block_order: 'blocks' } as const;
+  const walk = (node: any, keys: string[]) => {
+    if (Array.isArray(node)) {
+      node.forEach((item, i) => walk(item, keys.concat(String(i))));
+      return;
+    }
+    if (!isPlainObject(node)) return;
+    for (const [list, collection] of Object.entries(lists)) {
+      const ids = node[list];
+      const entries = node[collection];
+      if (!Array.isArray(ids) || !isPlainObject(entries)) continue;
+      const missing = ids.filter(
+        (id) => typeof id !== 'string' || !has(entries, id),
+      );
+      if (missing.length > 0) {
+        issues.push(
+          `${keys.concat(list).join('.')} lists ${missing
+            .map((id) => JSON.stringify(id))
+            .join(', ')}, which ${keys.concat(collection).join('.')} lacks`,
+        );
+      }
+    }
+    for (const [k, v] of Object.entries(node)) walk(v, keys.concat(k));
+  };
+  walk(content, []);
+  return issues;
+}
+
 /** Insert a key after the nearest key that precedes it in `reference`. */
 function insertKey(
   target: Record<string, any>,

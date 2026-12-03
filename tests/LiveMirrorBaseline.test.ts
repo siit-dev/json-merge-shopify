@@ -47,13 +47,17 @@ const deployedTheme = (files: Record<string, any>) => {
 const index = (ref = 'main') =>
   parseBaselineIndex(repo.raw(BASELINE_INDEX, ref));
 
-/** Deploy main's current bytes of `files` to live-mirror. */
+/**
+ * Deploy main's current bytes of `files` to live-mirror, as production.yml
+ * does: the `production` branch moves to main, then live-mirror gets a commit.
+ */
 const deploy = (
   files: string[],
   message: (mainSource: string) => string,
   transform?: (file: string, raw: string) => string,
 ) => {
   const mainSource = repo.head('main');
+  repo.git('branch', '-f', 'production', 'main');
   const contents: Record<string, string> = {};
   for (const file of files) {
     const raw = repo.raw(file, 'main');
@@ -70,19 +74,18 @@ describe('4. a verified deploy newer than the baseline is the base', () => {
     deployedTheme({ [PAGE]: page({ x: 'X0', y: 'Y0' }) });
     repo.commit('main', { [PAGE]: page({ x: 'X1', y: 'Y0' }) }, 'x = X1');
   };
-  const afterDeploy = async () => {
+  const afterDeploy = async (extra: Partial<GitMergerOptions> = {}) => {
     // Main re-edits the deployed key, and the merchant edits another one.
     repo.commit('main', { [PAGE]: page({ x: 'X2', y: 'Y0' }) }, 'x = X2');
     repo.commit('live-mirror', { [PAGE]: page({ x: 'X1', y: 'Y3' }) }, SHOPIFY);
-    const result = await new GitMerger(options()).run();
-    expect(result.hasErrors).toBe(false);
-    return result;
+    return new GitMerger(options(extra)).run();
   };
 
   it('keeps main re-editing a deployed key', async () => {
     setup();
     const deployCommit = deploy([PAGE], provenance(PAGE));
-    const result = await afterDeploy();
+    const result = await afterDeploy({ requireBaseline: true });
+    expect(result.hasErrors).toBe(false);
 
     expect(result.baseSources?.[PAGE]).toContain(
       `verified deploy ${deployCommit}`,
@@ -93,36 +96,89 @@ describe('4. a verified deploy newer than the baseline is the base', () => {
     });
   });
 
-  it.each([
+  // A deploy that changed the path after the baseline but cannot be verified
+  // makes the base unknown: it is neither used nor silently skipped.
+  const side = () => {
+    repo.git('branch', 'side', 'main');
+    return repo.commit('side', { 'file.txt': 'side' }, 'Side work');
+  };
+  const unverified: Array<[string, () => string]> = [
     [
       'without provenance trailers',
       () => deploy([PAGE], () => 'Sync from production: deploy'),
     ],
     [
-      'when the deployed file was transformed',
+      'whose file was transformed',
       () =>
         deploy([PAGE], provenance(PAGE), (_file, raw) =>
           raw.replace('"X1"', '"X1 (transformed)"'),
         ),
     ],
     [
-      'when the path is not listed',
+      'that does not list the path',
       () => deploy([PAGE], provenance('templates/other.json')),
     ],
     [
-      'when the subject does not match liveDeployCommitPattern',
-      () =>
-        deploy([PAGE], (mainSource) =>
-          provenance(PAGE)(mainSource).replace(
-            'Sync from production',
-            'Manual push',
-          ),
-        ),
+      'whose main commit is not on main',
+      () => {
+        const commit = side();
+        return deploy(
+          [PAGE],
+          () =>
+            `Sync from production: x\n\nMain-Source-Commit: ${commit}\nDeployed-Paths: ${PAGE}`,
+        );
+      },
     ],
-  ])('does not use a deploy %s', async (_label, makeDeploy) => {
+  ];
+
+  it.each(unverified)(
+    'falls back to the legacy base after a deploy %s',
+    async (_label, makeDeploy) => {
+      setup();
+      const deployCommit = makeDeploy();
+      const result = await afterDeploy();
+      expect(result.hasErrors).toBe(false);
+
+      expect(result.baseSources?.[PAGE]).toContain(
+        `(legacy: unverified deploy ${deployCommit} after the baseline)`,
+      );
+      // The legacy base here is the production deploy, so x = X2 survives.
+      expect(repo.read(PAGE, 'main').sections.main.settings).toEqual({
+        x: 'X2',
+        y: 'Y3',
+      });
+    },
+  );
+
+  it.each(unverified)(
+    'stops in strict mode after a deploy %s',
+    async (_label, makeDeploy) => {
+      setup();
+      const deployCommit = makeDeploy();
+      const head = repo.head();
+      const result = await afterDeploy({ requireBaseline: true });
+
+      expect(result.hasErrors).toBe(true);
+      expect(String(result.error)).toContain(
+        `deploy ${deployCommit} changed ${PAGE} after the baseline`,
+      );
+      // Nothing published: main's last commit is still its own x = X2 edit.
+      expect(repo.head()).not.toBe(head);
+      expect(repo.message().trim()).toBe('x = X2');
+      expect(repo.git('status', '--porcelain', '--', BASELINE)).toBe('');
+    },
+  );
+
+  it('treats a commit not matching liveDeployCommitPattern as a live edit', async () => {
     setup();
-    makeDeploy();
+    deploy([PAGE], (mainSource) =>
+      provenance(PAGE)(mainSource).replace(
+        'Sync from production',
+        'Manual push',
+      ),
+    );
     const result = await afterDeploy();
+    expect(result.hasErrors).toBe(false);
 
     expect(result.baseSources?.[PAGE]).toMatch(/^baseline: live /);
     // With the older baseline as the base, both sides changed x.
@@ -136,20 +192,6 @@ describe('4. a verified deploy newer than the baseline is the base', () => {
       'Conflicts resolved by preferred: theirs (changed on both sides):\n' +
         `- ${PAGE}: sections.main.settings.x: main "X2", live `,
     );
-  });
-
-  it('does not use a deploy whose main commit is not on main', async () => {
-    setup();
-    repo.git('checkout', '-q', '-b', 'side', 'main');
-    repo.git('checkout', '-q', 'main');
-    const side = repo.commit('side', { 'file.txt': 'side' }, 'Side work');
-    deploy(
-      [PAGE],
-      () =>
-        `Sync from production: x\n\nMain-Source-Commit: ${side}\nDeployed-Paths: ${PAGE}`,
-    );
-    const result = await afterDeploy();
-    expect(result.baseSources?.[PAGE]).toMatch(/^baseline: live /);
   });
 });
 
@@ -190,45 +232,49 @@ describe('5. acceptance', () => {
   it('keeps an older source for a skipped path, and a later deploy still wins for it', async () => {
     const A = 'templates/a.json';
     const B = 'templates/b.json';
-    const seed = deployedTheme({ [A]: page({ v: 0 }), [B]: page({ v: 0 }) });
+    deployedTheme({ [A]: page({ v: 0 }), [B]: page({ v: 0 }) });
     const seededSource = index().paths[A].source;
-    expect(seed).toBeTruthy();
 
-    repo.commit('main', { [A]: page({ v: 1 }), [B]: page({ v: 1 }) }, 'v = 1');
-    const deployCommit = deploy([A, B], provenance('templates/'));
+    // The merchant edits B only: A is skipped and keeps its older source.
     const live1 = repo.commit(
       'live-mirror',
-      { [B]: page({ v: 1, merchant: 'yes' }) },
+      { [B]: page({ v: 0, merchant: 'yes' }) },
       SHOPIFY,
     );
-
     const first = await new GitMerger(options()).run();
     expect(first.hasErrors).toBe(false);
-    expect(first.baseSources?.[A]).toContain(`verified deploy ${deployCommit}`);
     expect(first.baselineUpdated).toEqual([B]);
     expect(index().paths[A].source).toBe(seededSource);
     expect(index().paths[B].source).toBe(live1);
 
-    // Main re-edits A (undeployed); the merchant edits B again.
-    repo.commit('main', { [A]: page({ v: 2 }) }, 'v = 2');
-    repo.commit(
+    // A deploy of A, newer than A's source; then main re-edits A, and the
+    // merchant edits B again.
+    repo.commit('main', { [A]: page({ v: 1 }) }, 'A: v = 1');
+    const deployCommit = deploy([A], provenance('templates/'));
+    repo.commit('main', { [A]: page({ v: 2 }) }, 'A: v = 2');
+    const live2 = repo.commit(
       'live-mirror',
-      { [B]: page({ v: 1, merchant: 'again' }) },
+      { [B]: page({ v: 0, merchant: 'again' }) },
       SHOPIFY,
     );
     const second = await new GitMerger(options()).run();
     expect(second.hasErrors).toBe(false);
-    // A's source is older than the deploy, so the deploy is its base...
+    // The deploy is A's base, so main's re-edit survives...
     expect(second.baseSources?.[A]).toContain(
       `verified deploy ${deployCommit}`,
     );
-    // ...while B's newer accepted version wins over the deploy.
-    expect(second.baseSources?.[B]).toBe(`baseline: live ${live1} accepted`);
     expect(repo.read(A, 'main').sections.main.settings).toEqual({ v: 2 });
+    // ...while B's newer accepted version is its base.
+    expect(second.baseSources?.[B]).toBe(`baseline: live ${live1} accepted`);
     expect(repo.read(B, 'main').sections.main.settings).toEqual({
-      v: 1,
+      v: 0,
       merchant: 'again',
     });
+    // Live's A changed (by the deploy), so A's entry advances too: the
+    // baseline no longer depends on finding that deploy again.
+    expect(second.baselineUpdated).toEqual([A, B]);
+    expect(index().paths[A].source).toBe(live2);
+    expect(repo.read(`${BASELINE}/${A}`, 'main')).toEqual(page({ v: 1 }));
   });
 });
 
@@ -319,7 +365,7 @@ describe('6. strict mode, corrupt baselines and the seed', () => {
     ).run();
     expect(result.hasErrors).toBe(false);
     expect(result.baseSources?.[NEW]).toBe(
-      `verified deploy ${deployCommit} (Main-Source-Commit ${mainSource}); no baseline entry yet`,
+      `verified deploy ${deployCommit} (Main-Source-Commit ${mainSource}); ${NEW} has no baseline entry`,
     );
     expect(repo.read(NEW, 'main').sections.main.settings).toEqual({
       n: 2,
@@ -389,10 +435,21 @@ describe('6. strict mode, corrupt baselines and the seed', () => {
     await expect(merger.applySeed(decisions)).rejects.toThrow(
       'no decision for',
     );
-    const choose = (keyPath: string) =>
-      keyPath === 'general.cta' || keyPath === 'sections.faq' ? 'keep' : 'take';
-    for (const item of decisions.decisions)
-      item.decision = choose(item.keyPath);
+    // Taking live's order without its FAQ section would leave a dangling ID.
+    for (const item of decisions.decisions) {
+      item.decision = ['general.cta', 'sections.faq'].includes(item.keyPath)
+        ? 'keep'
+        : 'take';
+    }
+    await expect(merger.applySeed(decisions)).rejects.toThrow(
+      'order lists "faq", which sections lacks',
+    );
+    expect(repo.git('status', '--porcelain')).toBe('');
+
+    const keepMain = ['general.cta', 'sections.faq', 'order'];
+    for (const item of decisions.decisions) {
+      item.decision = keepMain.includes(item.keyPath) ? 'keep' : 'take';
+    }
     const stale = JSON.parse(JSON.stringify(decisions));
     stale.decisions[1].fingerprint = '0'.repeat(16);
     await expect(merger.applySeed(stale)).rejects.toThrow('stale decision');
@@ -434,7 +491,7 @@ describe('6. strict mode, corrupt baselines and the seed', () => {
       'general.cta=keep',
       'sections.main.settings.heading=take',
       'sections.faq=keep',
-      'order=take',
+      'order=keep',
     ]);
 
     const message = repo.message();
@@ -656,5 +713,97 @@ describe('checks ported from the parallel 1.1.0 draft', () => {
     expect(result.mergedFiles).toEqual([ACCOUNT]);
     expect(repo.read(ACCOUNT, 'main')).toEqual(page({ c: 1 }));
     expect(index().paths[ACCOUNT].state).toBe('accepted');
+  });
+});
+
+describe('review fixes', () => {
+  const LOCALE = 'locales/en.default.json';
+
+  it('stores live content in the baseline, not the keys the locale safety net kept', async () => {
+    deployedTheme({ [LOCALE]: { g: { x: 'X', k: 'K' } } });
+    const live = repo.commit(
+      'live-mirror',
+      { [LOCALE]: { g: { x: 'X2' } } },
+      SHOPIFY,
+    );
+
+    const result = await new GitMerger(options()).run();
+    expect(result.hasErrors).toBe(false);
+    expect(repo.read(LOCALE, 'main')).toEqual({ g: { x: 'X2', k: 'K' } });
+    expect(repo.read(`${BASELINE}/${LOCALE}`, 'main')).toEqual({
+      g: { x: 'X2' },
+    });
+    expect(index().paths[LOCALE].source).toBe(live);
+
+    // No churn: an unrelated live push leaves the locale's entry alone.
+    const head = repo.head();
+    repo.commit('live-mirror', { 'snippets/a.liquid': 'x' }, SHOPIFY);
+    const rerun = await new GitMerger(options()).run();
+    expect(rerun.hasCommitted).toBe(false);
+    expect(repo.head()).toBe(head);
+  });
+
+  it('lists kept keys in a baseline-only commit', async () => {
+    deployedTheme({ [LOCALE]: { g: { x: 'X', k: 'K' } } });
+    repo.commit('live-mirror', { [LOCALE]: { g: { x: 'X' } } }, SHOPIFY);
+
+    const result = await new GitMerger(options()).run();
+    expect(result.hasCommitted).toBe(true);
+    expect(result.mergedFiles).toEqual([]);
+    expect(repo.message()).toContain(
+      `baseline only (${LOCALE})\n\nKept translation keys that live-mirror no longer has (allowLocaleDeletionsFromLive is off):\n- ${LOCALE}: g.k`,
+    );
+  });
+
+  it('treats an absent entry like a missing one when both sides have the file', async () => {
+    const NEW = 'templates/new.json';
+    deployedTheme({ [PAGE]: page({ a: 0 }) });
+    // Seeded as main-only, then deployed without provenance.
+    repo.commit('main', { [NEW]: page({ a: 'a0', b: 'b0' }) }, 'New');
+    commitBaseline(repo, [PAGE, NEW]);
+    expect(index().paths[NEW].state).toBe('absent');
+    deploy([NEW], () => 'Sync from production: no provenance');
+    repo.commit('main', { [NEW]: page({ a: 'a0', b: 'b1' }) }, 'b = b1');
+    repo.commit('live-mirror', { [NEW]: page({ a: 'a1', b: 'b0' }) }, SHOPIFY);
+    const head = repo.head();
+
+    const strict = await new GitMerger(
+      options({ requireBaseline: true }),
+    ).run();
+    expect(strict.hasErrors).toBe(true);
+    expect(String(strict.error)).toContain(`records ${NEW} as absent`);
+    expect(repo.head()).toBe(head);
+
+    repo.git('reset', '-q', '--hard', 'HEAD');
+    const legacy = await new GitMerger(options()).run();
+    expect(legacy.hasErrors).toBe(false);
+    expect(legacy.baseSources?.[NEW]).toContain('(legacy: ');
+    expect(repo.read(NEW, 'main').sections.main.settings).toEqual({
+      a: 'a1',
+      b: 'b1',
+    });
+  });
+
+  it('does not recreate a file main deleted after a verified deploy', async () => {
+    const OLD = 'templates/old.json';
+    deployedTheme({ [PAGE]: page({ a: 0 }), [OLD]: page({ n: 0 }) });
+    repo.commit('main', { [OLD]: page({ n: 1 }) }, 'n = 1');
+    deploy([OLD], provenance(OLD));
+    repo.commit('main', { [OLD]: null }, 'Delete old');
+    repo.commit('live-mirror', { [PAGE]: page({ a: 1 }) }, SHOPIFY);
+
+    const result = await new GitMerger(options({ createNewFiles: true })).run();
+    expect(result.hasErrors).toBe(false);
+    expect(repo.exists(OLD)).toBe(false);
+    expect(result.mergedFiles).toEqual([PAGE]);
+  });
+
+  it('refuses to seed when no theme JSON matches', async () => {
+    repo = new TestRepo();
+    repo.commit('main', { 'file.txt': 'x' }, 'Init');
+    repo.git('branch', 'live-mirror', 'main');
+    await expect(new GitMerger(options()).planSeed()).rejects.toThrow(
+      'No theme JSON files match jsonPaths',
+    );
   });
 });
