@@ -116,6 +116,13 @@ export interface GitMergerOptions {
   verbose?: boolean;
 }
 
+export interface JsonValidationError {
+  filePath: string;
+  message: string;
+  startRow: number;
+  startColumn: number;
+}
+
 export interface GitMergerResult {
   mergedFiles?: string[];
   hasConflict?: boolean;
@@ -423,7 +430,8 @@ export class GitMerger {
     };
   }
 
-  async run(): Promise<GitMergerResult> {
+  /** beforeWrite runs on the clean main tree, before the merge writes files. */
+  async run(beforeWrite?: () => Promise<void>): Promise<GitMergerResult> {
     this.resetRunState();
     // 0. Do we have uncommitted changes?
     let status = await this.git.status();
@@ -461,6 +469,7 @@ export class GitMerger {
       }
 
       // 4. Merge the JSON files - take the last file content from all 3 branches: main, live-mirror and production
+      await beforeWrite?.();
       const { hasConflict, mergedFiles } = await this.mergeJsonFiles(allJsons);
 
       // 3b. Check if there are conflicts - if there are, abort the commit and ask the user to resolve them.
@@ -1087,7 +1096,13 @@ export class GitMerger {
           knownVersions.push(await this.readBaselineContent(file));
         }
         const deploy = await this.findDeployBase(file, entry?.source ?? null);
-        if (deploy?.verified) knownVersions.push(deploy.content);
+        if (deploy?.verified) {
+          knownVersions.push(deploy.content);
+        } else if (deploy && this.requireBaseline) {
+          throw new BaselineError(
+            `Deploy ${deploy.hash} changed ${file} without verifiable provenance; cannot import it into "${this.mainBranch}" in strict mode.`,
+          );
+        }
       } catch (error) {
         if (!(error instanceof BaselineError)) throw error;
         this.baselineProblems.push(error.message);
@@ -1610,6 +1625,7 @@ export class GitMerger {
    */
   async applySeed(
     decisionsFile: SeedDecisionsFile | string,
+    beforeWrite?: () => Promise<void>,
   ): Promise<SeedResult> {
     this.resetRunState();
     const reviewed: SeedDecisionsFile =
@@ -1656,6 +1672,8 @@ export class GitMerger {
       );
     }
 
+    // Let callers capture the clean main tree before the seed writes files.
+    await beforeWrite?.();
     const index: BaselineIndex = emptyIndex();
     for (const {
       file,
@@ -2108,6 +2126,27 @@ export class GitMerger {
    */
   async validateJson(paths: string[]): Promise<boolean> {
     await this.logWarning('Checking JSON validity using `shopify theme check`');
+    const errors = await this.collectJsonValidationErrors(paths);
+    if (errors.length) {
+      await this.logError(
+        'The following JSON files have errors:\n' +
+          errors
+            .map(
+              (issue) =>
+                `  - ${issue.filePath} (${issue.startRow}:${issue.startColumn} - ${issue.message})`,
+            )
+            .join('\n'),
+      );
+      return false;
+    }
+    await this.logSuccess('JSON files are valid.');
+    return true;
+  }
+
+  /** Run Theme Check and return JSON errors, optionally limited to given paths. */
+  async collectJsonValidationErrors(
+    paths?: string[],
+  ): Promise<JsonValidationError[]> {
     let stdout: string;
     let exitCode = 0;
     let diagnostics = '';
@@ -2143,7 +2182,7 @@ export class GitMerger {
         await this.logWarning(
           'Shopify CLI was not found; validation was explicitly disabled for a missing tool.',
         );
-        return true;
+        return [];
       }
       if (!Number.isInteger(error.exitCode) || error.signal || error.timedOut) {
         throw new Error('Shopify Theme Check could not run.');
@@ -2252,27 +2291,13 @@ export class GitMerger {
         : absolute;
       return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
     };
-    const selected = new Set(paths.map(canonical));
-    const errors = issues.filter(
+    const selected = paths && new Set(paths.map(canonical));
+    return issues.filter(
       (issue) =>
         issue.severity === 'error' &&
         issue.filePath.endsWith('.json') &&
-        selected.has(canonical(issue.filePath)),
+        (!selected || selected.has(canonical(issue.filePath))),
     );
-    if (errors.length) {
-      await this.logError(
-        'The following JSON files have errors:\n' +
-          errors
-            .map(
-              (issue) =>
-                `  - ${issue.filePath} (${issue.startRow}:${issue.startColumn} - ${issue.message})`,
-            )
-            .join('\n'),
-      );
-      return false;
-    }
-    await this.logSuccess('JSON files are valid.');
-    return true;
   }
 
   /**
