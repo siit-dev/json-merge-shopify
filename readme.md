@@ -51,6 +51,26 @@ To use it, import the `GitMerger` class. It has the following options:
 - `jsonPaths`: the paths to the JSON files to merge (default: `['templates/**/*.json', 'locales/*.json', 'config/*.json', 'sections/**/*.json']`)
 - `exitIfNoExistingDeployment` (default: `true`): whether or not to exit if there is no commit on the `production` branch
 - `checkJsonValidity` (default: `true`): whether or not to check the validity of the JSON files using `shopify theme check`
+- `allowLocaleDeletionsFromLive` (default: `false`): whether the `live-mirror` branch may delete translation keys from `locales/*.json`. See [Locale safety net](#locale-safety-net).
+
+### Locale safety net
+
+Shopify never needs to delete a translation key from a storefront locale file, but a merge can drop one: when the
+merge base already contains a key that `main` added and the theme has not deployed yet, the key looks deleted on
+`live-mirror`. A missing key then fails Theme Check (`TranslationKeyExists`) wherever the theme uses it.
+
+So, by default, after merging each `locales/*.json` file the merger puts back every key `main` has that the merge
+result dropped, recursively. It is a final pass over the merge result, independent of the merge base:
+
+- `live-mirror` can still add keys and change values;
+- `main` can still delete keys;
+- templates, sections and `config` files are not affected: a merchant can still delete a section or a block.
+
+The keys put back are listed in the log, in the commit message body and in the `restoredLocaleKeys` field of the
+`run()` result. Set `allowLocaleDeletionsFromLive: true` to accept deletions from `live-mirror` instead.
+
+Limits: a key `main` deleted but has not deployed yet can still come back from `live-mirror`, because additions
+from `live-mirror` are allowed. The safety net does not stop value changes either; a correct merge base does.
 
 When a merged Shopify commit contains both `Committed from shop:` and `Theme last edited by:`, the automated commit keeps its configured title and appends `Committed from shop: <shop>` and `Theme edited by: <editors>` to the body. Editors are deduplicated per shop. A `Shopify-Source-Commit` footer records the source branch position so later runs only consider new Shopify commits. The first run uses the time of the most recent `[AUTOMATED]` commit as a best-effort boundary. If there is no Shopify attribution, the message stays unchanged.
 
