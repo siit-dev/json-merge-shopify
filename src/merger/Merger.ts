@@ -28,6 +28,18 @@ export interface ConflictNode {
   PATH: string;
 }
 
+/**
+ * A conflict the merger settled on its own, so a reviewer can see it:
+ * `both-changed` when both sides changed a value differently and the
+ * preferred side won, `edit-delete` when one side changed a value the other
+ * side deleted.
+ */
+export interface MergeResolution {
+  path: string;
+  kind: 'both-changed' | 'edit-delete';
+  taken: 'ours' | 'theirs';
+}
+
 export class Merger {
   ours: any;
   theirs: any;
@@ -36,6 +48,8 @@ export class Merger {
   preferred?: PreferredSide;
   deletionsAllowed: boolean = true;
   _hasConflicts: boolean = false;
+  /** The conflicts the last `merge()` settled without a conflict node. */
+  resolutions: MergeResolution[] = [];
   /** Paths of the `order` / `block_order` lists merged by `mergeArray`. */
   private orderListPaths: Path[] = [];
 
@@ -64,6 +78,7 @@ export class Merger {
       Array.isArray(this.theirs) &&
       Array.isArray(this.ancestor);
     this.orderListPaths = [];
+    this.resolutions = [];
     const result = isArray
       ? this.mergeArray(this.ancestor, this.ours, this.theirs)
       : this.mergeObject(this.ancestor, this.ours, this.theirs);
@@ -119,7 +134,17 @@ export class Merger {
         } else {
           // The value was removed on one side but not the other
           // If it was removed on their side, take theirs. Otherwise, keep ours.
-          if (!theirValueExists && this.deletionsAllowed) {
+          const takeTheirs = !theirValueExists && this.deletionsAllowed;
+          const survivor = ourValueExists ? ourValue : theirValue;
+          if (JSON.stringify(survivor) !== JSON.stringify(ancestorValue)) {
+            // One side changed the value the other side deleted.
+            this.resolutions.push({
+              path: subPath.join('.'),
+              kind: 'edit-delete',
+              taken: takeTheirs ? 'theirs' : 'ours',
+            });
+          }
+          if (takeTheirs) {
             ourNode[key] = theirValue;
           }
         }
@@ -192,6 +217,13 @@ export class Merger {
 
       // If we get here, we have a conflict at this key
       // In this case, we take the value from the preferred branch.
+      if (this.preferred === 'ours' || this.preferred === 'theirs') {
+        this.resolutions.push({
+          path: subPath.join('.'),
+          kind: 'both-changed',
+          taken: this.preferred,
+        });
+      }
       if (this.preferred === 'ours') {
         continue;
       } else if (this.preferred === 'theirs') {

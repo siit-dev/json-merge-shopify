@@ -723,7 +723,7 @@ it('uses the last automated commit time on the first attributed run', async () =
   expect(message).not.toContain('Alice');
 });
 
-it('keeps the original message when Shopify metadata is absent', async () => {
+it('keeps the original message, plus the source trailer, when Shopify metadata is absent', async () => {
   const sourceHead = await commitSourceEdit(
     'templates/page.json',
     'new',
@@ -739,8 +739,9 @@ it('keeps the original message when Shopify metadata is absent', async () => {
   (merger as any).lastSourceCommit = sourceHead;
   await merger.commit();
 
+  // Every sync names the live-mirror commit it merged, even without editors.
   expect((await git.raw(['show', '-s', '--format=%B', 'HEAD'])).trim()).toBe(
-    '[AUTOMATED] custom',
+    `[AUTOMATED] custom\n\nShopify-Source-Commit: ${sourceHead}`,
   );
 });
 
@@ -760,7 +761,7 @@ it('does not attribute a commit created only by post-merge hooks', async () => {
   await merger.commit();
 
   expect((await git.raw(['show', '-s', '--format=%B', 'HEAD'])).trim()).toBe(
-    '[AUTOMATED] hook',
+    `[AUTOMATED] hook\n\nShopify-Source-Commit: ${sourceHead}`,
   );
 });
 
@@ -788,7 +789,7 @@ it('omits attribution when the saved Shopify source commit is unreachable', asyn
   await merger.commit();
 
   expect((await git.raw(['show', '-s', '--format=%B', 'HEAD'])).trim()).toBe(
-    '[AUTOMATED] current',
+    `[AUTOMATED] current\n\nShopify-Source-Commit: ${sourceHead}`,
   );
   expect(warning).toHaveBeenCalledWith(
     'Shopify source commit is no longer reachable; omitting attribution.',

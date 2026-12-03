@@ -46,12 +46,87 @@ To use it, import the `GitMerger` class. It has the following options:
 - `mainBranch`: the name of the main branch (default: `main`)
 - `liveMirrorBranch`: the name of the live mirror branch (default: `live-mirror`)
 - `productionBranch`: the name of the production branch (default: `production`)
-- `commitMessage`: the commit message to use (default: `[AUTOMATED] Update JSON files from ``#liveMirror#`` branch: #files#`). When Shopify commit messages provide a shop and editor, the merger appends attribution to the body and a `Shopify-Source-Commit` footer for subsequent runs.
+- `commitMessage`: the commit message to use (default: `[AUTOMATED] Update JSON files from ``#liveMirror#`` branch: #files#`). `#files#` lists the theme files only; a run that only updates the merge baseline says `merge baseline only`. Every commit ends with a `Shopify-Source-Commit` footer naming the `live-mirror` commit it merged, and the body adds Shopify attribution when the merged commits provide a shop and editor.
 - `preferred`: the preferred strategy for the merger (default: `theirs`)
 - `jsonPaths`: the paths to the JSON files to merge (default: `['templates/**/*.json', 'locales/*.json', 'config/*.json', 'sections/**/*.json']`)
 - `exitIfNoExistingDeployment` (default: `true`): whether or not to exit if there is no commit on the `production` branch
 - `checkJsonValidity` (default: `true`): whether or not to check the validity of the JSON files using `shopify theme check`
 - `allowLocaleDeletionsFromLive` (default: `false`): whether the `live-mirror` branch may delete translation keys from `locales/*.json`. See [Locale safety net](#locale-safety-net).
+- `requireBaseline` (default: `false`): stop, instead of falling back to the legacy base selection, when `main` has no merge baseline or a file on both branches has neither a baseline entry nor a verified deploy. See [Merge baseline](#merge-baseline).
+- `liveDeployCommitPattern` (default: `^Sync from production:`): a regular expression for the subject of the `live-mirror` commits a deploy writes. See [Verified deploys](#verified-deploys).
+
+### Merge baseline
+
+A 3-way merge needs the version both branches started from. The legacy base selection took it from the last
+automated sync commit on `main`, or the last `production` commit, whichever was newer by author date. A sync
+commit holds `main`'s merged result, including work `main` has not deployed yet, so the next sync read that work as
+deleted or changed on the live theme and reverted it.
+
+With a merge baseline, the base of each file is **the last version of `live-mirror` that `main` accepted**. It is
+stored in the theme repository, next to the workflows, so no Shopify deploy copies it:
+
+```
+.github/live-mirror-baseline/index.json                 path -> { "source": <live-mirror commit>, "state": "accepted" | "absent" }
+.github/live-mirror-baseline/templates/index.json       the accepted content of templates/index.json
+```
+
+Each sync writes the files it merged and the baseline entries it advanced in the same commit. An entry advances
+whenever `live-mirror`'s version of the path changed since it was accepted, even when `main` already had the change
+(the commit then lists `merge baseline only`). A rerun with nothing new writes nothing. A conflict writes nothing.
+Paths skipped by the run (for example a file only one branch has) keep their entry. Add the folder to the theme's
+`.prettierignore`: the merger stores it as plain two-space JSON.
+
+A repository has no baseline until it is seeded. Until then the merger keeps the legacy base selection (and writes
+no baseline), unless `requireBaseline` is on: then the run stops before writing anything. A corrupt baseline always
+stops the run.
+
+#### Seeding
+
+The seed records, once, which differences between `main` and `live-mirror` are `main`'s own work and which are live
+changes `main` should take:
+
+1. `npx json-merge-shopify seed` (or `merger.seed()`) lists every difference, file by file and key by key, as JSON
+   Pointers. It changes nothing.
+2. Review them and write a decisions file. `keep` keeps `main`'s value, `take` takes `live-mirror`'s. A file-level
+   value covers the whole file; a pointer covers everything at or below it, and the longest pointer wins:
+
+   ```json
+   {
+     "liveCommit": "<the live-mirror commit you reviewed>",
+     "files": {
+       "templates/index.json": "keep",
+       "locales/en.default.json": { "/products/facets": "keep", "/general/new_key": "take" }
+     }
+   }
+   ```
+
+3. `npx json-merge-shopify seed --decisions decisions.json --commit` (or `merger.seed({ decisionsFile })`) applies
+   the `take` decisions and records `live-mirror`'s current content as accepted for every path, in one commit.
+
+Every difference needs a decision, every decision must match a difference, and `liveCommit` must still be the
+`live-mirror` head: a stale or incomplete review fails instead of guessing. Run `npx json-merge-shopify seed --help`
+for the options. Then turn `requireBaseline` on.
+
+#### Verified deploys
+
+A deploy writes `main`'s files to the live theme, so it is a newer version both branches share. A `live-mirror`
+commit counts as a deploy, and becomes the base of a file, when:
+
+- its subject matches `liveDeployCommitPattern`;
+- its message ends with trailers naming the `main` commit it carried and the paths it wrote:
+
+  ```
+  Main-Source-Commit: <the main commit the deploy carried>
+  Deployed-Paths: templates/, locales/en.default.json
+  ```
+
+  (`Deployed-Paths` may repeat; a value ending in `/` covers a folder);
+- that `main` commit is in `main`'s history, and the deploy's copy of the file is byte for byte the `main` commit's
+  (so a deploy that transformed the file is not used);
+- it is newer than the file's accepted version.
+
+Without such a deploy, a `main` change to a value the deploy already shipped would conflict with the deployed value,
+and `preferred: theirs` would revert it.
 
 ### Locale safety net
 
@@ -72,7 +147,10 @@ The keys put back are listed in the log, in the commit message body and in the `
 Limits: a key `main` deleted but has not deployed yet can still come back from `live-mirror`, because additions
 from `live-mirror` are allowed. The safety net does not stop value changes either; a correct merge base does.
 
-When a merged Shopify commit contains both `Committed from shop:` and `Theme last edited by:`, the automated commit keeps its configured title and appends `Committed from shop: <shop>` and `Theme edited by: <editors>` to the body. Editors are deduplicated per shop. A `Shopify-Source-Commit` footer records the source branch position so later runs only consider new Shopify commits. The first run uses the time of the most recent `[AUTOMATED]` commit as a best-effort boundary. If there is no Shopify attribution, the message stays unchanged.
+Conflicts the merger settles on its own (both branches changed a value, or one changed what the other deleted) are
+listed in the commit message body and in the `resolvedConflicts` field of the `run()` result, with the side kept.
+
+When a merged Shopify commit contains `Committed from shop:` and an editor line (`Changed by:` or `Theme last edited by:`), the automated commit keeps its configured title and appends `Committed from shop: <shop>` and `Theme edited by: <editors>` to the body. Editors are deduplicated per shop. The `Shopify-Source-Commit` footer, written on every sync, records the source branch position so later runs only consider new Shopify commits. The first run uses the time of the most recent `[AUTOMATED]` commit as a best-effort boundary.
 
 ```javascript title="path/to/json-merger.js"
 const { GitMerger } = require('@smartimpact-it/json-merge-shopify');

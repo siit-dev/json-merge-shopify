@@ -1,8 +1,11 @@
 {
   "name": "@smartimpact-it/json-merge-shopify",
-  "version": "1.0.43",
+  "version": "1.1.0",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
+  "bin": {
+    "json-merge-shopify": "lib/cli.js"
+  },
   "scripts": {
     "build": "tsc",
     "test": "jest",
